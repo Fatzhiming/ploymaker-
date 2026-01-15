@@ -1,0 +1,179 @@
+//@version=6
+strategy("MACD二次金叉做多策略-固定盈亏比", overlay = false, default_qty_type = strategy.cash, default_qty_value = 10000, initial_capital = 100000, commission_type = strategy.commission.percent, commission_value = 0.0, margin_long = 100, pyramiding = 0) 
+
+// ===================== 基础参数 =====================
+float  sourceInput  = input.source(close, "Source")
+int    fastLenInput = input.int(12, "Fast length",   1)
+int    slowLenInput = input.int(26, "Slow length",   1)
+int    sigLenInput  = input.int(9,  "Signal length", 1)
+string oscTypeInput = input.string("EMA", "Oscillator MA type", ["EMA", "SMA"], display = display.data_window)
+string sigTypeInput = input.string("EMA", "Signal MA type",     ["EMA", "SMA"], display = display.data_window)
+float  long_num     = input.float(2,title = "多单止盈",group = "止盈阈值",inline = "1")
+float  short_num    = input.float(2,title = "空单止盈",group = "止盈阈值",inline = "1")
+bool long_chose     = input.bool(true,title = "做多",group = "止盈选择",inline = "1")
+bool short_chose    = input.bool(true,title = "做空",group = "止盈选择",inline = "1")
+// 均线计算函数
+ma(float source, int length, simple string maType) =>
+    switch maType
+        "EMA" => ta.ema(source, length)
+        "SMA" => ta.sma(source, length)
+
+// MACD核心计算
+float maFast = ma(sourceInput, fastLenInput, oscTypeInput)
+float maSlow = ma(sourceInput, slowLenInput, oscTypeInput)
+float macd   = maFast - maSlow
+float signal = ma(macd, sigLenInput, sigTypeInput)
+float hist   = macd - signal
+color hColor = hist >= 0 ? hist > hist[1] ? #26a69a : #b2dfdb : hist > hist[1] ? #ffcdd2 : #ff5252
+
+// 交叉/区间检测
+bool goldenCross = ta.crossover(macd, signal)  // 金叉：MACD上穿信号线
+bool deadCross = ta.crossunder(macd, signal)  // 死叉：MACD下穿信号线
+bool positiveZone = macd > 0 and signal > 0   // 水上（正区间）
+bool negativeZone = macd < 0 and signal < 0   // 水下（负区间）
+
+// ===================== 新增：止损相关变量 =====================
+var int long_d1_bar_index = na          // 记录D1死叉出现的K线索引
+var int short_d1_bar_index = na
+var float long_range_lowest = na        // 记录D1死叉到G2金叉区间的最低价
+var float short_range_lowest = na
+var bool long_calc_low_flag = false     // 开启/关闭区间最低价计算的标记
+var bool short_calc_low_flag = false
+
+
+// ===================== 正区间二次金叉状态机（保留原有逻辑+新增止损计算） =====================
+var int long_posState = 0  // 0=区间外,2=等待D1,3=等待G2,4=完成
+var bool plotG2InPositive = false
+if positiveZone 
+    plotG2InPositive := false
+    if long_posState == 0
+        long_posState := 2  // 进入水上，等待D1死叉
+    
+    // 触发D1死叉时：记录K线索引，初始化最低价，开启计算标记
+    if long_posState == 2 and deadCross
+        long_posState := 3
+        long_d1_bar_index := bar_index       // 保存D1死叉的K线位置
+        long_calc_low_flag := true           // 开始计算区间最低价
+        long_range_lowest := low             // 初始化最低价为当前K线低点
+    
+    // 触发G2金叉时：标记信号，关闭计算标记
+    if long_posState == 3 and goldenCross
+        plotG2InPositive := true
+        long_posState := 4
+        long_calc_low_flag := false          // 停止计算区间最低价
+    
+    // 持续计算D1到G2区间内的最低价
+    if long_calc_low_flag and bar_index >= long_d1_bar_index
+        long_range_lowest := math.min(long_range_lowest, low)  // 取区间内所有K线的最低点
+else
+    // 离开水上区间，重置所有状态
+    if macd <= 0 and signal <= 0
+        long_posState := 0
+        plotG2InPositive := false
+        long_d1_bar_index := na
+        long_range_lowest := na
+        long_calc_low_flag := false
+
+// ===================== 正区间二次死叉状态机（保留原有逻辑+新增止损计算） =====================
+var int short_posState = 0  // 0=区间外,2=等待D1,3=等待G2,4=完成
+var bool plotD2InNegative = false
+if negativeZone 
+    plotD2InNegative := false
+    if short_posState == 0
+        short_posState := 2  // 进入水上，等待D1死叉
+    
+    // 触发D1死叉时：记录K线索引，初始化最低价，开启计算标记
+    if short_posState == 2 and goldenCross
+        short_posState := 3
+        short_d1_bar_index := bar_index       // 保存D1死叉的K线位置
+        short_calc_low_flag := true           // 开始计算区间最低价
+        short_range_lowest := high             // 初始化最低价为当前K线低点
+    
+    // 触发G2金叉时：标记信号，关闭计算标记
+    if short_posState == 3 and deadCross
+        plotD2InNegative := true
+        short_posState := 4
+        short_calc_low_flag := false          // 停止计算区间最低价
+    
+    // 持续计算D1到G2区间内的最低价
+    if short_calc_low_flag and bar_index >= short_d1_bar_index
+        short_range_lowest := math.max(short_range_lowest,high)  // 取区间内所有K线的最低点
+else
+    // 离开水上区间，重置所有状态
+    if macd >= 0 and signal >= 0
+        short_posState := 0
+        plotD2InNegative := false
+        short_d1_bar_index := na
+        short_range_lowest := na
+        short_calc_low_flag := false
+
+// ===================== 负区间二次死叉状态机（保留原有） =====================
+var int negState = 0
+// var bool plotD2InNegative = false
+if negativeZone
+    plotD2InNegative := false
+    if negState == 0
+        negState := 2
+    if negState == 1 and deadCross
+        negState := 2
+    if negState == 2 and goldenCross
+        negState := 3
+    if negState == 3 and deadCross
+        plotD2InNegative := true
+        negState := 4
+else
+    if macd >= 0 and signal >= 0
+        negState := 0
+        plotD2InNegative := false
+
+// ===================== 绘图（保留原有） =====================
+plotchar(series = plotG2InPositive ? macd : na, title = "Second Golden Cross in Positive", char = "▲", location = location.absolute, color = color.green,size=size.tiny)
+plotchar(series = plotD2InNegative  ? macd : na, title = "Second Dead Cross in Negative",  char = "▼", location = location.absolute, color = color.red,   size = size.tiny)
+hline(0, "Zero", #787b8680)
+plot(hist, "Histogram", hColor, style = plot.style_columns,force_overlay = false)
+plot(macd, "MACD",force_overlay = false)
+plot(signal, "Signal line", #ff6d00,force_overlay = false)
+
+// ===================== 交易逻辑（保留止盈+新增止损） =====================
+// 新增：锁定出场价格变量
+var float locked_long_limit = na
+var float locked_long_stop = na
+var float locked_short_limit = na
+var float locked_short_stop = na
+// 记录锁定价格被设置时的 bar_index（用于处理同一根K线开平仓导致未被重置的问题）
+var int locked_long_bar = na
+var int locked_short_bar = na
+
+// 开仓：无持仓 + G2金叉信号，同时立即锁定止盈止损价格
+// 仅在信号首次出现的 bar 触发，防止连续多根 K 线重复下单
+if strategy.opentrades==0 and plotG2InPositive and long_chose and not plotG2InPositive[1]
+    strategy.entry("L1",strategy.long,comment = "做多")
+    // 立即锁定止盈止损价格（使用开仓时的价格计算）
+    locked_long_limit := close + ((close-long_range_lowest)*long_num)
+    locked_long_stop := long_range_lowest
+    locked_long_bar := bar_index
+    strategy.exit('TPL_1', 'L1', limit=locked_long_limit, stop=locked_long_stop)
+
+if strategy.opentrades==0 and plotD2InNegative and short_chose and not plotD2InNegative[1]
+    strategy.entry("S1",strategy.short,comment = "做空")
+    // 立即锁定止盈止损价格（使用开仓时的价格计算）
+    locked_short_limit := close - ((short_range_lowest-close)*short_num)
+    locked_short_stop := short_range_lowest
+    locked_short_bar := bar_index
+    strategy.exit('TPL_1', 'S1', limit=locked_short_limit, stop=locked_short_stop)
+
+// 绘图使用锁定的价格（从开仓信号开始显示，直到平仓）
+plot(not na(locked_long_limit) ? locked_long_limit : na, color = color.green, force_overlay = true, style=plot.style_steplinebr)
+plot(not na(locked_long_stop) ? locked_long_stop : na, color = color.red, force_overlay = true, style=plot.style_steplinebr)
+plot(not na(locked_short_limit) ? locked_short_limit : na, color = color.green, force_overlay = true, style=plot.style_steplinebr)
+plot(not na(locked_short_stop) ? locked_short_stop : na, color = color.red, force_overlay = true, style=plot.style_steplinebr)
+
+// 平仓后重置锁定价格（使用前一个bar的状态判断）
+// 平仓后重置锁定价格（使用前一个bar的状态判断）或若锁定发生在上一根bar则在下一根bar清除
+if strategy.position_size == 0 and (strategy.position_size[1] != 0 or (not na(locked_long_bar) and bar_index > locked_long_bar) or (not na(locked_short_bar) and bar_index > locked_short_bar))
+    locked_long_limit := na
+    locked_long_stop := na
+    locked_short_limit := na
+    locked_short_stop := na
+    locked_long_bar := na
+    locked_short_bar := na
